@@ -1,3 +1,5 @@
+"""Run-length encoder CLI: reads <in_dir>/*.in, writes <out_dir>/<stem>.out (RLE format)."""
+
 import gc
 import os
 
@@ -153,7 +155,8 @@ def encode_rle(data: bytes) -> bytes | bytearray:
                         append_ch(b[:i])
                         append_dg(b'1' * i)
                 t = (x | nz).to_bytes(t_len, 'little')
-                append_ch(t.translate(hi_to_az, az))
+                chars = t.translate(hi_to_az, az)
+                append_ch(chars)
 
                 inv = m80 ^ nz
                 v = inv >> 7
