@@ -16,6 +16,53 @@ SMALL_BIG = (
     b'11', b'12', b'13', b'14', b'15', b'16',
 )
 CHUNK_SIZE = 16384
+DIG_ASCII = (b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9')
+
+
+def kogge_prefix(nz: int, m80: int) -> tuple[int, int]:
+    """Kogge-Stone prefix over per-byte 'equal to next byte' flags.
+
+    Returns (v, has_ge9): v holds the per-byte prefix run counts, has_ge9 is
+    1 if any run reaches 9.
+    """
+    inv = m80 ^ nz
+    v = inv >> 7
+    p = inv - v
+    v += (v << 8) & p
+    p &= p << 8
+    has_ge9 = 0
+    if p:
+        v += (v << 16) & p
+        p &= p << 16
+        if p:
+            v += (v << 32) & p
+            p &= p << 32
+            if p:
+                has_ge9 = 1
+                v += (v << 64) & p
+    return v, has_ge9
+
+
+def flush_big(dig_raw: bytes, t: bytes, marks: bytes | None, start: int, append_big) -> None:
+    """Append big counts for every 0xff in dig_raw from `start` onward.
+
+    `marks` (TAG_TO_FF translation of t) is computed lazily; kept if provided,
+    computed only if still None.
+    """
+    bfind = dig_raw.translate(BIG_MARK).find
+    pos = start
+    while True:
+        k = bfind(b'\xff', pos)
+        if k < 0:
+            break
+        dv = dig_raw[k]
+        if dv < 144:
+            append_big(SMALL_BIG[dv - 128])
+        else:
+            if marks is None:
+                marks = t.translate(TAG_TO_FF)
+            append_big(str(k - marks.rfind(b'\xff', 0, k)).encode('ascii'))
+        pos = k + 1
 
 
 def encode_rle(data: bytes) -> bytes | bytearray:
@@ -34,8 +81,6 @@ def encode_rle(data: bytes) -> bytes | bytearray:
     kogge_trans = KOGGE_TRANS
     low_128 = LOW_128
     tag_to_ff = TAG_TO_FF
-    big_mark = BIG_MARK
-    small_big = SMALL_BIG
     big_counts: list[bytes] = []
     append_big = big_counts.append
     cs = CHUNK_SIZE
@@ -51,40 +96,11 @@ def encode_rle(data: bytes) -> bytes | bytearray:
             return out
         t = (x | nz).to_bytes(n, 'little')
         chars = t.translate(hi_to_az, az)
-        inv = m80 ^ nz
-        v = inv >> 7
-        p = inv - v
-        v += (v << 8) & p
-        p &= p << 8
-        has_ge9 = 0
-        if p:
-            v += (v << 16) & p
-            p &= p << 16
-            if p:
-                v += (v << 32) & p
-                p &= p << 32
-                if p:
-                    has_ge9 = 1
-                    v += (v << 64) & p
+        v, has_ge9 = kogge_prefix(nz, m80)
         dig_raw = ((v << 8) | nz).to_bytes(n + 1, 'little')
         digits = dig_raw.translate(kogge_trans, low_128)
         if has_ge9 and b'\xff' in digits:
-            bmarks = dig_raw.translate(big_mark)
-            marks = None
-            pos = 0
-            bfind = bmarks.find
-            while True:
-                k = bfind(b'\xff', pos)
-                if k < 0:
-                    break
-                dv = dig_raw[k]
-                if dv < 144:
-                    append_big(small_big[dv - 128])
-                else:
-                    if marks is None:
-                        marks = t.translate(tag_to_ff)
-                    append_big(str(k - marks.rfind(b'\xff', 0, k)).encode('ascii'))
-                pos = k + 1
+            flush_big(dig_raw, t, None, 0, append_big)
     else:
         mv = memoryview(b)
         m7f_c = from_bytes(b'\x7f' * cs, 'little')
@@ -126,7 +142,7 @@ def encode_rle(data: bytes) -> bytes | bytearray:
                     if carry:
                         fl = carry + 1
                         if fl <= 9:
-                            append_dg(bytes([48 + fl]))
+                            append_dg(DIG_ASCII[fl])
                         elif fl == 10:
                             append_dg(b'\x80')
                         else:
@@ -158,21 +174,7 @@ def encode_rle(data: bytes) -> bytes | bytearray:
                 chars = t.translate(hi_to_az, az)
                 append_ch(chars)
 
-                inv = m80 ^ nz
-                v = inv >> 7
-                p = inv - v
-                v += (v << 8) & p
-                p &= p << 8
-                has_ge9 = 0
-                if p:
-                    v += (v << 16) & p
-                    p &= p << 16
-                    if p:
-                        v += (v << 32) & p
-                        p &= p << 32
-                        if p:
-                            has_ge9 = 1
-                            v += (v << 64) & p
+                v, has_ge9 = kogge_prefix(nz, m80)
 
                 dig_raw = ((v << 8) | nz).to_bytes(clen + 1, 'little')
                 dg = dig_raw.translate(kogge_trans, low_128)
@@ -197,7 +199,7 @@ def encode_rle(data: bytes) -> bytes | bytearray:
                         first_in = marks.find(b'\xff') + 1
                     tf = carry + first_in
                     if tf <= 9:
-                        fd = bytes([48 + tf])
+                        fd = DIG_ASCII[tf]
                     elif tf == 10:
                         fd = b'\x80'
                     else:
@@ -206,37 +208,9 @@ def encode_rle(data: bytes) -> bytes | bytearray:
                     dg_tail = dg[1:]
                     dg = fd + dg_tail
                     if has_ge9 and b'\xff' in dg_tail:
-                        bmarks = dig_raw.translate(big_mark)
-                        pos = first_in
-                        bfind = bmarks.find
-                        while True:
-                            k = bfind(b'\xff', pos)
-                            if k < 0:
-                                break
-                            dv = dig_raw[k]
-                            if dv < 144:
-                                append_big(small_big[dv - 128])
-                            else:
-                                if marks is None:
-                                    marks = t.translate(tag_to_ff)
-                                append_big(str(k - marks.rfind(b'\xff', 0, k)).encode('ascii'))
-                            pos = k + 1
+                        flush_big(dig_raw, t, marks, first_in, append_big)
                 elif has_ge9 and b'\xff' in dg:
-                    bmarks = dig_raw.translate(big_mark)
-                    pos = 0
-                    bfind = bmarks.find
-                    while True:
-                        k = bfind(b'\xff', pos)
-                        if k < 0:
-                            break
-                        dv = dig_raw[k]
-                        if dv < 144:
-                            append_big(small_big[dv - 128])
-                        else:
-                            if marks is None:
-                                marks = t.translate(tag_to_ff)
-                            append_big(str(k - marks.rfind(b'\xff', 0, k)).encode('ascii'))
-                        pos = k + 1
+                    flush_big(dig_raw, t, marks, 0, append_big)
 
                 append_dg(dg)
                 carry = new_carry
